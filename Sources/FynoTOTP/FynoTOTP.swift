@@ -1,209 +1,191 @@
 import Foundation
-import CryptoKit
-import CommonCrypto
 
-@available(iOS 13.0, *)
+/// Entry point of the SDK. Every completion handler is called on the main queue.
+///
+/// Instances are lightweight: all of them share one database connection and one serial work
+/// queue, so calls run in the order they're made, even across instances.
 public class FynoTOTP {
-    private let keyStorage: KeyStorage
-    private let dbHelper: DatabaseHelper
-    private let STATUS_ACTIVE = 1
-    private let STATUS_INACTIVE = 0
-    
-    public init() {
-        self.dbHelper = try! DatabaseHelper()
-        self.keyStorage = KeyStorage()
-    }
-    
-    // MARK: - Init Fyno config
-    
-    public func initFynoConfig(wsid: String, distinctId: String, completion: @escaping (Result<Void, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let uuid = self.getDeviceUuid()
-                try self.dbHelper.initFynoConfig(wsid: wsid, distinctId: distinctId, uuid: uuid)
-                DispatchQueue.main.async { completion(.success(())) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-    
-    private func getDeviceUuid() -> String {
-        if let uuid = dbHelper.getDeviceUuid() {
-            return uuid
-        } else {
-            let newUUID = UUID().uuidString
-            // store it (initFynoConfig expects to be called to persist) — not storing here directly
-            return newUUID
-        }
-    }
-    
-    
-    // MARK: - Tenant register & config
-    
-    public func registerTenant(tenantId: String, tenantLabel: String, totpToken: String, completion: @escaping (Result<Void, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try self.dbHelper.registerTenant(tenantId: tenantId, tenantLabel: tenantLabel)
-                try self.setKeySync(tenantId: tenantId, totpToken: totpToken, status: self.STATUS_ACTIVE)
-                DispatchQueue.main.async { completion(.success(())) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-    
-    public func setConfig(tenantId: String, config: TotpConfig, completion: @escaping (Result<Void, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let encoder = JSONEncoder()
-                let data = try encoder.encode(config)
-                let json = String(data: data, encoding: .utf8) ?? "{}"
-                try self.dbHelper.setConfig(tenantId: tenantId, configJson: json)
-                DispatchQueue.main.async { completion(.success(())) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-    
-    public func deleteTenantData(tenantId: String) {
-        // Delete DB rows
-        dbHelper.deleteTenant(tenantId: tenantId)
-        
-        // Delete Keychain secret
-        keyStorage.deleteSecret(alias: tenantId)
-    }
-    
-    // MARK: - Key Storage (synchronous internal helper)
-    
-    private func setKeySync(tenantId: String, totpToken: String, status: Int) throws {
-        let alias = tenantId // KeyStorage builds full alias
-        guard let secretData = totpToken.data(using: .utf8) else { throw FynoError.invalidSecret }
-        try keyStorage.storeSecret(alias: alias, secret: secretData)
-        // store alias in DB so DB still references where to find the secret
-        try dbHelper.setKey(tenantId: tenantId, secretAlias: "fyno_totp_secret_\(alias)", iv: nil, status: status)
-    }
-    
-    // MARK: - Get TOTP
-    
-    public func getTotp(tenantId: String, completion: @escaping (Result<String?, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                guard let totpData = try self.dbHelper.getTotpData(tenantId: tenantId) else {
-                    DispatchQueue.main.async { completion(.success(nil)) }
-                    return
-                }
-                if totpData.status != self.STATUS_ACTIVE {
-                    DispatchQueue.main.async { completion(.success(nil)) }
-                    return
-                }
-                // alias stored in DB includes fyno_totp_secret_ prefix (we saved like that)
-                // we need the tenant id part to pass to KeyStorage which will add prefix again -> KeyStorage uses fyno_totp_secret_<alias>
-                // To avoid double prefixing, our DB stored alias equals actual key in Keychain, so we strip prefix when calling retrieveSecret.
-                let storedAlias = totpData.encryptedSecretAlias // e.g. "fyno_totp_secret_tenantId"
-                let aliasToUse: String
-                if storedAlias.hasPrefix("fyno_totp_secret_") {
-                    aliasToUse = String(storedAlias.dropFirst("fyno_totp_secret_".count))
-                } else {
-                    aliasToUse = storedAlias
-                }
-                let secretData = try self.keyStorage.retrieveSecret(alias: aliasToUse)
-                guard let secretString = String(data: secretData, encoding: .utf8) else {
-                    throw FynoError.invalidSecretEncoding
-                }
-                
-                let config = totpData.config
-                
-                let otp = try self.generateTOTP(secret: Array(secretString.utf8),
-                                                digits: config.digits,
-                                                algorithm: config.algorithm,
-                                                period: config.period)
-                DispatchQueue.main.async { completion(.success(otp)) }
-            } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
-            }
-        }
-    }
-    
-    // MARK: - TOTP generation
-    
-    /// secret bytes, digits, algorithm: "SHA1", "SHA256", "SHA512", period (seconds)
-    private func generateTOTP(secret: [UInt8], digits: Int, algorithm: String, period: Int) throws -> String {
-        let time = UInt64(Date().timeIntervalSince1970)
-        let counter = time / UInt64(period)
-        var counterBe = counter.bigEndian
-        let counterData = withUnsafeBytes(of: &counterBe) { Data($0) } // 8 bytes BE
-        
-        let hash: [UInt8]
-        switch algorithm.uppercased() {
-        case "SHA1":
-            hash = hmacSHA1(key: secret, message: [UInt8](counterData))
-        case "SHA256":
-            hash = hmacCryptoKitSHA256(key: secret, message: [UInt8](counterData))
-        case "SHA512":
-            hash = hmacCryptoKitSHA512(key: secret, message: [UInt8](counterData))
-        default:
-            throw FynoError.unsupportedAlgorithm
-        }
-        
-        // dynamic truncation
-        guard let offset = hash.last.map({ Int($0 & 0x0f) }) else { throw FynoError.hashingFailed }
-        let slice = Array(hash[offset..<(offset+4)])
-        var truncated: UInt32 = 0
-        truncated |= UInt32(slice[0]) << 24
-        truncated |= UInt32(slice[1]) << 16
-        truncated |= UInt32(slice[2]) << 8
-        truncated |= UInt32(slice[3])
-        truncated = truncated & 0x7fffffff
-        let mod = UInt32(pow(10.0, Double(digits)))
-        let otp = Int(truncated % mod)
-        return String(format: "%0\(digits)d", otp)
-    }
-    
-    // MARK: - HMAC helpers
-    
-    private func hmacSHA1(key: [UInt8], message: [UInt8]) -> [UInt8] {
-        var mac = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
-        key.withUnsafeBytes { keyBuf in
-            message.withUnsafeBytes { msgBuf in
-                CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA1),
-                       keyBuf.baseAddress, key.count,
-                       msgBuf.baseAddress, message.count,
-                       &mac)
-            }
-        }
-        return mac
-    }
-    
-    private func hmacCryptoKitSHA256(key: [UInt8], message: [UInt8]) -> [UInt8] {
-        let k = SymmetricKey(data: Data(key))
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(message), using: k)
-        return Array(mac)
-    }
-    
-    private func hmacCryptoKitSHA512(key: [UInt8], message: [UInt8]) -> [UInt8] {
-        let k = SymmetricKey(data: Data(key))
-        let mac = HMAC<SHA512>.authenticationCode(for: Data(message), using: k)
-        return Array(mac)
-    }
-    
-    // MARK: - Fetch Active Tenants
-    public func fetchActiveTenants(completion: @escaping (Result<[ActiveTenant], Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let tenants = self.dbHelper.getActiveTenants()
-            DispatchQueue.main.async {
-                completion(.success(tenants))
-            }
-        }
-    }
-}
+    private static let STATUS_ACTIVE = 1
+    private static let STATUS_INACTIVE = 0
 
-public enum FynoError: Error {
-    case invalidSecret
-    case invalidSecretEncoding
-    case unsupportedAlgorithm
-    case hashingFailed
-    case base64DecodeFailed
-    case secretDecodeFailed
+    private static let workQueue = DispatchQueue(label: "io.fyno.totp", qos: .userInitiated)
+    // Only touched on workQueue.
+    private static var databases: [String: DatabaseHelper] = [:]
+    private static var clockOffset: TimeInterval = 0
+
+    private let keyStorage: KeyStorage
+    private let databaseDirectory: URL?
+    private let wipesOrphanedSecrets: Bool
+
+    /// - Parameters:
+    ///   - keychainAccessGroup: shared Keychain access group, needed to generate codes from an app
+    ///     extension. When set, the SDK no longer clears leftover secrets after a reinstall,
+    ///     because other apps or extensions in the group may still be using them.
+    ///   - keychainAccessibility: when secrets can be read. Use `.afterFirstUnlockThisDeviceOnly`
+    ///     to generate codes while the device is locked.
+    public convenience init(keychainAccessGroup: String? = nil,
+                            keychainAccessibility: KeychainAccessibility = .whenUnlockedThisDeviceOnly) {
+        self.init(keyStorage: KeyStorage(accessGroup: keychainAccessGroup, accessibility: keychainAccessibility),
+                  databaseDirectory: nil,
+                  wipesOrphanedSecrets: keychainAccessGroup == nil)
+    }
+
+    init(keyStorage: KeyStorage, databaseDirectory: URL?, wipesOrphanedSecrets: Bool) {
+        self.keyStorage = keyStorage
+        self.databaseDirectory = databaseDirectory
+        self.wipesOrphanedSecrets = wipesOrphanedSecrets
+    }
+
+    // MARK: - Init Fyno config
+
+    public func initFynoConfig(wsid: String, distinctId: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        run(completion) {
+            try self.database().initFynoConfig(wsid: wsid, distinctId: distinctId)
+        }
+    }
+
+    /// The UUID identifying this app install, as sent in `CompletionRequest.deviceUuid`.
+    public func getDeviceUuid(completion: @escaping (Result<String, Error>) -> Void) {
+        run(completion) {
+            try self.database().getOrCreateDeviceUuid()
+        }
+    }
+
+    // MARK: - Tenant register & config
+
+    public func registerTenant(tenantId: String, tenantLabel: String, totpToken: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        run(completion) {
+            try Self.validate(tenantId: tenantId)
+            guard !totpToken.isEmpty, let secret = totpToken.data(using: .utf8) else { throw FynoError.invalidSecret }
+
+            let db = try self.database()
+            let previousSecret = try db.tenantExists(tenantId: tenantId)
+                ? try? self.keyStorage.retrieveSecret(tenantId: tenantId)
+                : nil
+
+            try self.keyStorage.storeSecret(tenantId: tenantId, secret: secret)
+            do {
+                try db.registerTenant(tenantId: tenantId, tenantLabel: tenantLabel, status: Self.STATUS_ACTIVE)
+            } catch {
+                // Put the Keychain back the way it was so it stays in sync with the database.
+                if let previousSecret = previousSecret {
+                    try? self.keyStorage.storeSecret(tenantId: tenantId, secret: previousSecret)
+                } else {
+                    try? self.keyStorage.deleteSecret(tenantId: tenantId)
+                }
+                throw error
+            }
+        }
+    }
+
+    public func setConfig(tenantId: String, config: TotpConfig, completion: @escaping (Result<Void, Error>) -> Void) {
+        run(completion) {
+            try Self.validate(tenantId: tenantId)
+            try TOTPGenerator.validate(config)
+            let data = try JSONEncoder().encode(config)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw FynoError.invalidConfig(reason: "config could not be encoded")
+            }
+            try self.database().setConfig(tenantId: tenantId, configJson: json)
+        }
+    }
+
+    /// Activates or deactivates a tenant without deleting its secret.
+    /// Inactive tenants are excluded from `fetchActiveTenants` and `getTotp` fails with `FynoError.tenantInactive`.
+    public func setTenantActive(tenantId: String, isActive: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
+        run(completion) {
+            try Self.validate(tenantId: tenantId)
+            try self.database().setStatus(tenantId: tenantId, status: isActive ? Self.STATUS_ACTIVE : Self.STATUS_INACTIVE)
+        }
+    }
+
+    /// Deletes the tenant's database rows and Keychain secret. Deleting an unknown tenant succeeds.
+    public func deleteTenantData(tenantId: String, completion: ((Result<Void, Error>) -> Void)? = nil) {
+        run(completion ?? { _ in }) {
+            try Self.validate(tenantId: tenantId)
+            try self.database().deleteTenant(tenantId: tenantId)
+            try self.keyStorage.deleteSecret(tenantId: tenantId)
+        }
+    }
+
+    // MARK: - Fetch Active Tenants
+
+    public func fetchActiveTenants(completion: @escaping (Result<[ActiveTenant], Error>) -> Void) {
+        run(completion) {
+            try self.database().getActiveTenants(status: Self.STATUS_ACTIVE)
+        }
+    }
+
+    // MARK: - Get TOTP
+
+    /// The current code for the tenant. Fails with `FynoError.tenantNotFound`,
+    /// `.tenantInactive` or `.configMissing` instead of returning nil.
+    public func getTotp(tenantId: String, completion: @escaping (Result<String?, Error>) -> Void) {
+        getTotpCode(tenantId: tenantId) { result in
+            completion(result.map { $0.code })
+        }
+    }
+
+    /// The current code for the tenant, with its remaining validity for countdown UIs.
+    public func getTotpCode(tenantId: String, completion: @escaping (Result<TotpCode, Error>) -> Void) {
+        run(completion) {
+            try Self.validate(tenantId: tenantId)
+            guard let totpData = try self.database().getTotpData(tenantId: tenantId) else {
+                throw FynoError.tenantNotFound
+            }
+            guard totpData.status == Self.STATUS_ACTIVE else { throw FynoError.tenantInactive }
+            guard let config = totpData.config else { throw FynoError.configMissing }
+
+            let secretData = try self.keyStorage.retrieveSecret(tenantId: tenantId)
+            guard let secretString = String(data: secretData, encoding: .utf8) else {
+                throw FynoError.invalidSecretEncoding
+            }
+
+            let offset = Self.clockOffset
+            let now = Date().timeIntervalSince1970 + offset
+            let code = try TOTPGenerator.generate(secret: Array(secretString.utf8), time: now, config: config)
+            let remaining = TOTPGenerator.remainingSeconds(time: now, period: config.period)
+            let expiresAt = Date(timeIntervalSince1970: now.rounded(.down) + Double(remaining) - offset)
+            return TotpCode(code: code, period: config.period, remainingSeconds: remaining, expiresAt: expiresAt)
+        }
+    }
+
+    // MARK: - Clock
+
+    /// Corrects for a wrong device clock: pass `serverTime - deviceTime` in seconds, or 0 to reset.
+    /// Applies to all instances.
+    public func setClockOffset(_ seconds: TimeInterval) {
+        Self.workQueue.async {
+            Self.clockOffset = seconds.isFinite ? seconds : 0
+        }
+    }
+
+    // MARK: - Helpers
+
+    /// Must be called on workQueue.
+    private func database() throws -> DatabaseHelper {
+        let key = databaseDirectory?.path ?? ""
+        if let db = Self.databases[key] { return db }
+
+        let db = try DatabaseHelper(directory: databaseDirectory)
+        if db.isNewDatabase && wipesOrphanedSecrets {
+            // Fresh install or reinstall: Keychain items survive app deletion, the database doesn't.
+            keyStorage.deleteAllSecrets()
+        }
+        Self.databases[key] = db
+        return db
+    }
+
+    private static func validate(tenantId: String) throws {
+        guard !tenantId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw FynoError.invalidTenantId
+        }
+    }
+
+    private func run<T>(_ completion: @escaping (Result<T, Error>) -> Void, _ work: @escaping () throws -> T) {
+        Self.workQueue.async {
+            let result = Result { try work() }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
 }
