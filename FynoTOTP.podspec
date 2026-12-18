@@ -1,11 +1,11 @@
 Pod::Spec.new do |s|
   s.name             = 'FynoTOTP'
-  s.version          = '1.0.1'
+  s.version          = '1.1.0'
   s.summary          = 'Fyno TOTP SDK for iOS – Simple, secure, multi-tenant TOTP generation.'
   s.description      = <<-DESC
     FynoTOTP is a lightweight, secure TOTP generation SDK built for iOS.
-    Supports multi-tenant TOTPs, search, swipe-to-delete, and integrates easily 
-    with SwiftUI or UIKit applications.
+    Supports multiple tenants, stores secrets in the Keychain, and generates
+    RFC 6238 codes with SHA1, SHA256 or SHA512.
   DESC
 
   s.homepage         = 'https://github.com/fynoio/ios-totp'
@@ -20,14 +20,15 @@ Pod::Spec.new do |s|
   }
 
   # Platform
-  s.platform     = :ios, '13.0'
-  s.swift_version = '6.2'
+  s.platform     = :ios, '15.0'
+  s.swift_version = '5.0'
 
   # Source Files
   s.source_files = 'Sources/FynoTOTP/**/*.{swift}'
+  s.resource_bundles = { 'FynoTOTP_Privacy' => ['Sources/FynoTOTP/PrivacyInfo.xcprivacy'] }
 
   s.dependency "FMDB", "~> 2.7.5"
 
   # Frameworks
-  s.framework = 'Foundation'
+  s.frameworks = 'Foundation', 'Security', 'CryptoKit'
 end

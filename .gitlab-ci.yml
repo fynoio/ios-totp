@@ -10,8 +10,7 @@ variables:
   # Dependency scanning config
   DS_STAGE: "test"
 
-  # If your Node project is inside backend/, keep this.
-  # If your code is in repo root, change to "" or remove.
+  # Only scan the SDK sources.
   DS_INCLUDE_PATHS: "Sources/"
 
   # Secret detection config
